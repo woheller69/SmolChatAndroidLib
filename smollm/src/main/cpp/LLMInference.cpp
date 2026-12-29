@@ -182,17 +182,20 @@ LLMInference::startCompletion(const char *query) {
                                             /*add_special=*/_prevLen == 0, /*parse_special=*/true);
         }
     }
-    // create a llama_batch containing a single sequence
-    // see llama_batch_init for more details
-    _batch = new llama_batch();
-    _batch->token = _promptTokens.data();
-    _batch->n_tokens = _promptTokens.size();
+    // Initialize common_batch with the prompt tokens
+    _batch = common_batch(_ctx);
+    int64_t startPos = _kvLenBeforeDecode;
+    for (size_t i = 0; i < _promptTokens.size(); ++i) {
+        _batch.add(_promptTokens[i], startPos + i, 0, false);
+    }
+    if (_batch.size() > 0) {
+        _batch.set_output(_batch.size() - 1, true); // We need logits for the last token
+    }
 
     // Generation had no logging at all, so a stall was indistinguishable from
     // slowness in a logcat capture. Keep it to one line per turn.
     LOGi("startCompletion: %zu prompt tokens, ctxUsed=%d",
-         _promptTokens.size(), llama_memory_seq_pos_max(llama_get_memory(_ctx), 0) + 1);
-
+         _promptTokens.size(), startPos);
     return usedJinja;
 }
 
@@ -240,15 +243,16 @@ LLMInference::completionLoop() {
     uint32_t contextSize = llama_n_ctx(_ctx);
     _nCtxUsed = llama_memory_seq_pos_max(llama_get_memory(_ctx), 0) + 1;
 
-    if (_nCtxUsed + _batch->n_tokens > contextSize) {
+    if (_nCtxUsed + _batch.size() > contextSize) {
         throw std::runtime_error("context size reached");
     }
 
     auto start = ggml_time_us();
-    int status = llama_decode(_ctx, *_batch);
 
-    // Track if this was the prompt processing phase (batch size > 1)
-    bool wasPromptProcessing = (_batch->n_tokens > 1);
+    // Use the new API
+    int status = llama_process(_ctx, LLAMA_PROCESS_TYPE_DECODE, _batch.get());
+
+    bool wasPromptProcessing = (_batch.size() > 1);
     _decodingPrompt = false;
 
     // 1. HANDLE ACTUAL ERRORS
@@ -278,7 +282,7 @@ LLMInference::completionLoop() {
     _currToken = llama_sampler_sample(_sampler, _ctx, -1);
 
     if (llama_vocab_is_eog(llama_model_get_vocab(_model), _currToken)) {
-        addChatMessage(strdup(_response.data()), "assistant");
+        addChatMessage(_response.c_str(), "assistant"); // FIXED LEAK
         if (_storeChats) {
             _updatePrevLen();
         }
@@ -297,11 +301,11 @@ LLMInference::completionLoop() {
 
     _cacheResponseTokens += piece;
 
-    // re-init the batch with the newly predicted token
-    // key, value pairs of all previous tokens have been cached
-    // in the KV cache
-    _batch->token = &_currToken;
-    _batch->n_tokens = 1;
+    // Re-init batch for the next single-token generation
+    _batch.clear();
+
+    int64_t nextPos = llama_memory_seq_pos_max(llama_get_memory(_ctx), 0) + 1;
+    _batch.add(_currToken, nextPos, 0, true); // Logits needed for next sample
 
     if (_isValidUtf8(_cacheResponseTokens.c_str())) {
         _response += _cacheResponseTokens;
@@ -335,7 +339,7 @@ LLMInference::~LLMInference() {
     }
     llama_free(_ctx);
     llama_model_free(_model);
-    delete _batch;
+
     llama_sampler_free(_sampler);
 }
 

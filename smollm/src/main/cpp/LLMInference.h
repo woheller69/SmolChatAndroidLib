@@ -12,7 +12,7 @@ class LLMInference {
     llama_model*   _model;
     llama_sampler* _sampler;
     llama_token    _currToken;
-    llama_batch*   _batch;
+    common_batch _batch;
 
     // container to store user/assistant messages in the chat
     std::vector<llama_chat_message> _messages;
