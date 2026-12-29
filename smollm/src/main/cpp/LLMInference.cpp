@@ -106,7 +106,7 @@ LLMInference::addChatMessage(const char *message, const char *role) {
 }
 
 float
-LLMInference::getResponseGenerationTime() const {
+LLMInference::getResponseGenerationSpeed() const {
     return (float) _responseNumTokens / (_responseGenerationTime / 1e6);
 }
 
@@ -194,8 +194,8 @@ LLMInference::startCompletion(const char *query) {
 
     // Generation had no logging at all, so a stall was indistinguishable from
     // slowness in a logcat capture. Keep it to one line per turn.
-    LOGi("startCompletion: %zu prompt tokens, ctxUsed=%d",
-         _promptTokens.size(), startPos);
+    LOGi("startCompletion: %zu prompt tokens, ctxUsed=%lld",
+         _promptTokens.size(), (long long)startPos);
     return usedJinja;
 }
 
@@ -294,7 +294,7 @@ LLMInference::completionLoop() {
     auto end = ggml_time_us();
 
     // Only count time for generation, not prompt processing
-    if (!_decodingPrompt) {
+    if (!wasPromptProcessing) {
          _responseGenerationTime += (end - start);
          _responseNumTokens += 1;
     }

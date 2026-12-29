@@ -55,7 +55,7 @@ class LLMInference {
 
     void _updatePrevLen();
 
-    float getResponseGenerationTime() const;
+    float getResponseGenerationSpeed() const;
 
     int getContextSizeUsed() const;
 
