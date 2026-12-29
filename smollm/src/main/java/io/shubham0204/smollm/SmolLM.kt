@@ -300,8 +300,11 @@ class SmolLM {
         return response
     }
 
-    fun stop(){
+    fun stop() {
         stopped = true
+        if (nativePtr != 0L) {
+            stopNative(nativePtr)
+        }
     }
 
     /**
@@ -366,4 +369,6 @@ class SmolLM {
     private external fun stopCompletion(modelPtr: Long)
 
     private external fun benchModel(modelPtr: Long, pp: Int, tg: Int, pl: Int, nr: Int): String
+
+    private external fun stopNative(modelPtr: Long)
 }

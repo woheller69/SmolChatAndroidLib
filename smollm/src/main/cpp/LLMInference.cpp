@@ -3,10 +3,17 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 
 #define TAG "[SmolLMAndroid-Cpp]"
 #define LOGi(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGe(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+static bool llama_abort_callback(void * data) {
+    auto* inference = static_cast<LLMInference*>(data);
+    // Only abort if we are stuck in prompt processing AND stop was requested
+    return inference->_decodingPrompt && inference->isStopped();
+}
 
 void
 LLMInference::loadModel(const char *model_path, float minP, float temperature, float topP, int topK,
@@ -56,6 +63,9 @@ LLMInference::loadModel(const char *model_path, float minP, float temperature, f
         LOGe("llama_new_context_with_model() returned null)");
         throw std::runtime_error("llama_new_context_with_model() returned null");
     }
+
+    // Register abort callback AFTER context is created
+    llama_set_abort_callback(_ctx, llama_abort_callback, this);
 
     // create an instance of llama_sampler
     llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
@@ -107,6 +117,9 @@ LLMInference::getContextSizeUsed() const {
 
 bool
 LLMInference::startCompletion(const char *query) {
+    _isStopped.store(false);
+    _decodingPrompt = true; // Mark start of prompt processing
+    _kvLenBeforeDecode = llama_memory_seq_pos_max(llama_get_memory(_ctx), 0) + 1;
     bool usedJinja = true;
     if (!_storeChats) {
         _formattedMessages.clear();
@@ -226,19 +239,44 @@ LLMInference::completionLoop() {
     // have exceeded the context size of the model
     uint32_t contextSize = llama_n_ctx(_ctx);
     _nCtxUsed = llama_memory_seq_pos_max(llama_get_memory(_ctx), 0) + 1;
+
     if (_nCtxUsed + _batch->n_tokens > contextSize) {
         throw std::runtime_error("context size reached");
     }
 
     auto start = ggml_time_us();
-    // run the model
-    if (llama_decode(_ctx, *_batch) < 0) {
-        throw std::runtime_error("llama_decode() failed");
+    int status = llama_decode(_ctx, *_batch);
+
+    // Track if this was the prompt processing phase (batch size > 1)
+    bool wasPromptProcessing = (_batch->n_tokens > 1);
+    _decodingPrompt = false;
+
+    // 1. HANDLE ACTUAL ERRORS
+    if (status != 0) {
+        LOGe("completionLoop: Decode failed (status=%d). Discarding turn.", status);
+        discardCurrentTurn();
+        return "[EOG]";
     }
 
-    // sample a token and check if it is an EOG (end of generation token)
-    // convert the integer token to its corresponding word-piece
+    // 2. HANDLE USER STOP REQUEST
+    if (_isStopped.load()) {
+        if (wasPromptProcessing) {
+            // Stopped during prompt processing: The prompt wasn't fully integrated.
+            // We MUST discard this turn to prevent "model model" ghost tokens.
+            LOGi("completionLoop: Stopped during prompt processing. Discarding turn.");
+            discardCurrentTurn();
+        } else {
+            // Stopped during generation: The KV cache is already consistent with
+            // the partial text generated so far. We do NOTHING here.
+            // The loop will exit, and stopCompletion() will save the partial response.
+            LOGi("completionLoop: Stopped during generation. Keeping partial response.");
+        }
+        return "[EOG]";
+    }
+
+    // sample a token
     _currToken = llama_sampler_sample(_sampler, _ctx, -1);
+
     if (llama_vocab_is_eog(llama_model_get_vocab(_model), _currToken)) {
         addChatMessage(strdup(_response.data()), "assistant");
         if (_storeChats) {
@@ -247,10 +285,16 @@ LLMInference::completionLoop() {
         _response.clear();
         return "[EOG]";
     }
+
     std::string piece = common_token_to_piece(_ctx, _currToken, true);
     auto end = ggml_time_us();
-    _responseGenerationTime += (end - start);
-    _responseNumTokens += 1;
+
+    // Only count time for generation, not prompt processing
+    if (!_decodingPrompt) {
+         _responseGenerationTime += (end - start);
+         _responseNumTokens += 1;
+    }
+
     _cacheResponseTokens += piece;
 
     // re-init the batch with the newly predicted token
@@ -278,6 +322,10 @@ LLMInference::stopCompletion() {
     _response.clear();
 }
 
+void LLMInference::stop() {
+    _isStopped.store(true);
+}
+
 LLMInference::~LLMInference() {
     // free memory held by the message text in messages
     // (as we had used strdup() to create a malloc'ed copy)
@@ -289,6 +337,34 @@ LLMInference::~LLMInference() {
     llama_model_free(_model);
     delete _batch;
     llama_sampler_free(_sampler);
+}
+
+void LLMInference::discardCurrentTurn() {
+    // 1. Remove the user message we added in startCompletion
+    if (!_messages.empty()) {
+        auto& msg = _messages.back();
+        if (strcmp(msg.role, "user") == 0) {
+            free(const_cast<char *>(msg.role));
+            free(const_cast<char *>(msg.content));
+            _messages.pop_back();
+        }
+    }
+
+    // 2. Selectively roll back ONLY the current turn's tokens from the KV cache
+    // This preserves all previous turns in multi-turn conversations!
+    bool rmSuccess = llama_memory_seq_rm(llama_get_memory(_ctx), 0, _kvLenBeforeDecode, -1);
+    if (!rmSuccess) {
+        LOGe("Failed to rollback KV cache, falling back to full clear.");
+        llama_memory_clear(llama_get_memory(_ctx), true);
+        _prevLen = 0;
+    } else {
+        // Recalculate _prevLen to match the rolled-back history
+        _updatePrevLen();
+    }
+
+    // 3. Clear partial response buffers
+    _response.clear();
+    _cacheResponseTokens.clear();
 }
 
 std::string

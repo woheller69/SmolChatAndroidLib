@@ -4,6 +4,7 @@
 #include "llama.h"
 #include <string>
 #include <vector>
+#include <atomic>
 
 class LLMInference {
     // llama.cpp-specific types
@@ -12,8 +13,6 @@ class LLMInference {
     llama_sampler* _sampler;
     llama_token    _currToken;
     llama_batch*   _batch;
-
-    common_batch g_batch;
 
     // container to store user/assistant messages in the chat
     std::vector<llama_chat_message> _messages;
@@ -42,6 +41,9 @@ class LLMInference {
 
     bool _isValidUtf8(const char* response);
 
+    void discardCurrentTurn();
+    std::atomic<bool> _isStopped{false};
+    size_t _kvLenBeforeDecode = 0;
   public:
     void loadModel(const char* modelPath, float minP, float temperature, float topP, int topK,
                    float repeatPenalty, bool storeChats, long contextSize,
@@ -62,6 +64,9 @@ class LLMInference {
 
     std::string completionLoop();
 
+    void stop();
+    bool isStopped() const { return _isStopped.load(); }
+    bool _decodingPrompt = false; // Track if we are in prompt processing
     void stopCompletion();
 
     ~LLMInference();
